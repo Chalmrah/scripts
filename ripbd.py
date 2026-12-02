@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-# ripbd — rip Blu-ray titles to MKV with makemkvcon, picked in a TUI or named
-# on the command line.
+# ripbd — rip Blu-ray or DVD titles to MKV with makemkvcon, picked in a TUI or
+# named on the command line.
 #
 #   Titles -> <Folder>/<Folder> - tNN.mkv     (Folder defaults to the disc name)
 #
 # With no -t or -l it opens the TUI. Sources are the optical drives (found
 # through udev, so listing them never touches a busy drive) plus any ISO images
-# or BDMV folders given as PATH or added with `a`. Pick sources, tick titles
-# per source, and all sources rip at the same time. Titles within one source
-# rip one after another, since a drive reads one thing at a time.
+# or BDMV/VIDEO_TS folders given as PATH or added with `a`. Pick sources, tick
+# titles per source, and all sources rip at the same time. Titles within one
+# source rip one after another, since a drive reads one thing at a time.
 #
 # With -t or -l it runs straight through on the command line instead, which
 # also suits scripts and cron (no colour or progress line off a terminal).
@@ -21,7 +21,8 @@
 #   -l         list each source's titles and exit
 #   -n NAME    folder name instead of the disc's own title (one source only)
 #   -o DIR     where rips go (overrides RIPBD_ARCHIVE)
-#   PATH       an .iso image, or a folder holding BDMV/ (or BDMV itself)
+#   PATH       an .iso image, or a folder holding BDMV/ or VIDEO_TS/ (or that
+#              folder itself)
 #
 # Examples:
 #   ripbd                              TUI over every drive
@@ -32,7 +33,7 @@
 #
 # Env overrides:
 #   RIPBD_ARCHIVE     where rips go          (default <XDG videos dir>/Blu-ray,
-#                                             usually ~/Videos/Blu-ray)
+#                                             usually ~/Videos/Blu-ray; DVDs too)
 #   RIPBD_MINLENGTH   shortest title listed, in seconds (default 120). Title
 #                     numbers depend on it, so -l and -t must see the same value.
 #   RIPBD_MAKEMKVCON  makemkvcon binary      (default makemkvcon)
@@ -233,11 +234,12 @@ def path_source(p):
     if os.path.isfile(p) and p.lower().endswith('.iso'):
         return Source('iso', p, os.path.basename(p), 'ISO image')
     if os.path.isdir(p):
-        if os.path.basename(p) == 'BDMV':
+        if os.path.basename(p) in ('BDMV', 'VIDEO_TS'):
             p = os.path.dirname(p)
-        if os.path.isdir(os.path.join(p, 'BDMV')):
-            return Source('file', p, os.path.basename(p), 'BDMV folder')
-    raise ValueError(f'{tildify(p)}: not an .iso image or a folder holding BDMV/')
+        for sub in ('BDMV', 'VIDEO_TS'):
+            if os.path.isdir(os.path.join(p, sub)):
+                return Source('file', p, os.path.basename(p), f'{sub} folder')
+    raise ValueError(f'{tildify(p)}: not an .iso image or a folder holding BDMV/ or VIDEO_TS/')
 
 
 def main_title(titles):
@@ -698,7 +700,7 @@ class App:
             s = self.sources[self.cur]
             s.picked = not s.picked
         elif ch == 'a':
-            p = self.ask('Path to .iso or BDMV folder:')
+            p = self.ask('Path to .iso, BDMV or VIDEO_TS folder:')
             if p:
                 try:
                     s = path_source(p)
@@ -1156,7 +1158,7 @@ def main(argv):
             if len(drives) != 1:
                 err('No source given.' if drives else 'No optical drive found.',
                     ('Several drives here; pick one with -d: ' + ', '.join(s.label for s in drives))
-                    if drives else 'Give an .iso or BDMV folder instead.')
+                    if drives else 'Give an .iso, BDMV or VIDEO_TS folder instead.')
                 return 2
             sources = drives
         if args.name and len(sources) > 1:
@@ -1166,7 +1168,7 @@ def main(argv):
 
     sources = drives + paths
     if not sources:
-        err('No optical drives found and no ISO/BDMV paths given.')
+        err('No optical drives found and no ISO/BDMV/VIDEO_TS paths given.')
         return 1
     # Sources named on the command line are obviously wanted; so is a lone drive.
     for s in (wanted + paths) or (sources if len(sources) == 1 else []):
