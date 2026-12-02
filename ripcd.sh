@@ -136,8 +136,12 @@ finished_albums() {
 }
 
 # Album dirs created since the run started that never got a .log.
+# Dot-folders are skipped: whipper never makes one (its path filter turns a
+# leading . into _), but ripbd keeps its in-progress titles in
+# <Disc>/.ripbd-tNN.partial, and that must survive a failed CD rip into the
+# same folder.
 unfinished_new_albums() {
-    find "$ARCHIVE" -mindepth 2 -maxdepth 2 -type d -printf '%P\n' | sort |
+    find "$ARCHIVE" -mindepth 2 -maxdepth 2 -type d -not -name '.*' -printf '%P\n' | sort |
         comm -13 "$BEFORE" - |
         while IFS= read -r album; do
             compgen -G "$ARCHIVE/$album/*.log" > /dev/null || printf '%s\n' "$album"
