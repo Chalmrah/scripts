@@ -176,7 +176,7 @@ mkdir -p "$RAWLOG_DIR"
 RAWLOG="$RAWLOG_DIR/$(basename "$(readlink -f "$DEVICE")")-last.txt"
 
 FORMATTER_PY=$(cat <<'PY'
-import codecs, os, re, select, shutil, signal, sys
+import codecs, os, re, select, shutil, signal, sys, time
 
 # Ctrl-C reaches the whole pipeline; keep going so whipper's last words get
 # shown, and exit on EOF once whipper is gone.
@@ -207,6 +207,29 @@ def status(text):
     out.write('\r\x1b[K' + DIM(text[:width]))
     out.flush()
     status_shown = True
+
+# Overall progress as an OSC 9;4 report, which kitty, Ghostty, WezTerm and
+# Windows Terminal show in the window or tab title. Only on those: other
+# terminals (iTerm2, for one) take any OSC 9 as a desktop notification.
+OSC_PROGRESS = ISTTY and bool(os.environ.get('KITTY_WINDOW_ID') or os.environ.get('WT_SESSION')
+                              or os.environ.get('TERM_PROGRAM') in ('ghostty', 'WezTerm'))
+osc = dict(last=None, sent=0.0, best=0)
+
+def term_progress(state, pct=0):
+    # kitty drops a report it hasn't heard about for 60s, so repeat it.
+    now = time.monotonic()
+    if not OSC_PROGRESS or ((state, pct) == osc['last'] and now - osc['sent'] < 30):
+        return
+    osc['last'], osc['sent'] = (state, pct), now
+    out.write(f'\x1b]9;4;{state};{pct}\x1b\\')
+    out.flush()
+
+def track_progress(n, p=0):
+    # whipper restarts its % for each pass over a track (read, verify,
+    # encode, ...), so keep the bar from going backwards.
+    if st['total']:
+        osc['best'] = max(osc['best'], int((100 * (n - 1) + p) / st['total']))
+        term_progress(1, osc['best'])
 
 def say(s=''):
     clear_status()
@@ -277,6 +300,7 @@ def log(level, msg):
             if m[3]:
                 say(f"  {YEL('!')} {tnum(n)}  {YEL('retry ' + m[3])}")
             status(f'  ⋯ {tnum(n)}  {st["track"][1]}')
+            track_progress(n)
         elif msg.startswith('CRCs match for track'):
             st['crc_ok'] = True
         return
@@ -333,6 +357,7 @@ def handle(line):
         st['scanned'] = int(m[1])
         st['qerr'] += int(m[2])
         status(f"  ⋯ Reading table of contents  {tnum(int(m[1]))}")
+        term_progress(3)
         return
     if s.startswith('Peak level:'):
         return
@@ -369,6 +394,7 @@ def progress(seg):
         desc = re.sub(r' track \d+ of \d+( \(try \d+\))?', '', desc)
     if st['track']:
         status(f"  ⋯ {tnum(st['track'][0])}  {st['track'][1]}  · {desc} {m[2]}%")
+        track_progress(st['track'][0], int(m[2]))
     else:
         status(f'  ⋯ {desc} {m[2]}%')
 
@@ -379,6 +405,7 @@ def prompt(text):
     out.flush()
 
 def finish():
+    term_progress(0)
     flush_releases()
     end_scan()
     clear_status()

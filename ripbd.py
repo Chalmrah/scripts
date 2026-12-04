@@ -546,6 +546,7 @@ class App:
         getattr(self, 'draw_' + self.screen)()
         self.scr.noutrefresh()
         curses.doupdate()
+        PROGRESS.show(self.sources)
 
     def draw_sources(self):
         self.heading(0, 'ripbd · sources')
@@ -900,6 +901,43 @@ class StatusLine:
             self.shown = False
 
 
+class TermProgress:
+    """Overall progress as an OSC 9;4 report, which kitty, Ghostty, WezTerm and
+    Windows Terminal show in the window or tab title. Only on those: other
+    terminals (iTerm2, for one) take any OSC 9 as a desktop notification."""
+
+    def __init__(self):
+        env = os.environ
+        self.on = sys.stdout.isatty() and bool(
+            env.get('KITTY_WINDOW_ID') or env.get('WT_SESSION')
+            or env.get('TERM_PROGRAM') in ('ghostty', 'WezTerm'))
+        self.last, self.sent = None, 0.0
+
+    def show(self, sources):
+        state, pct = 0, 0
+        jobs = [j for s in sources for j in s.jobs]
+        if any(s.state == 'ripping' for s in sources) and jobs:
+            weight = [j.title.size or 1 for j in jobs]
+            got = sum(w * (j.pct if j.state == 'ripping' else j.state != 'queued')
+                      for w, j in zip(weight, jobs))
+            state, pct = 1, int(got * 100 / sum(weight))
+        elif any(s.state == 'scanning' for s in sources):
+            pcts = [s.pct for s in sources if s.state == 'scanning' and s.pct is not None]
+            state, pct = (1, int(min(pcts) * 100)) if pcts else (3, 0)
+        self.send(state, pct)
+
+    def send(self, state, pct=0):
+        # kitty drops a report it hasn't heard about for 60s, so repeat it.
+        if not self.on or ((state, pct) == self.last and time.time() - self.sent < 30):
+            return
+        self.last, self.sent = (state, pct), time.time()
+        sys.stdout.write(f'\x1b]9;4;{state};{pct}\x1b\\')
+        sys.stdout.flush()
+
+
+PROGRESS = TermProgress()
+
+
 def pick_titles(spec, titles):
     have = {t.idx for t in titles}
     if spec.strip() == 'all':
@@ -938,6 +976,7 @@ def cli(sources, args):
     def wait(render):
         while any(t.is_alive() for t in workers):
             status.show(render())
+            PROGRESS.show(sources)
             time.sleep(0.2)
         status.clear()
         workers.clear()
@@ -1193,4 +1232,8 @@ def main(argv):
 
 
 if __name__ == '__main__':
-    sys.exit(main(sys.argv[1:]))
+    try:
+        rc = main(sys.argv[1:])
+    finally:
+        PROGRESS.send(0)
+    sys.exit(rc)
