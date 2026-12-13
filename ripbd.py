@@ -5,10 +5,11 @@
 #   Titles -> <Folder>/<Folder> - tNN.mkv     (Folder defaults to the disc name)
 #
 # With no -t or -l it opens the TUI. Sources are the optical drives (found
-# through udev, so listing them never touches a busy drive) plus any ISO images
-# or BDMV/VIDEO_TS folders given as PATH or added with `a`. Pick sources, tick
-# titles per source, and all sources rip at the same time. Titles within one
-# source rip one after another, since a drive reads one thing at a time.
+# through udev, so listing them never touches a busy drive), or only those
+# named with -d, plus any ISO images or BDMV/VIDEO_TS folders given as PATH or
+# added with `a`. Pick sources, tick titles per source, and all sources rip at
+# the same time. Titles within one source rip one after another, since a drive
+# reads one thing at a time.
 #
 # With -t or -l it runs straight through on the command line instead, which
 # also suits scripts and cron (no colour or progress line off a terminal).
@@ -1205,7 +1206,9 @@ def main(argv):
             return 2
         return cli(sources, args)
 
-    sources = drives + paths
+    # -d limits the TUI to those drives, so a caller that owns one drive (a
+    # ripdesk pane) never offers another.
+    sources = (wanted or drives) + paths
     if not sources:
         err('No optical drives found and no ISO/BDMV/VIDEO_TS paths given.')
         return 1
