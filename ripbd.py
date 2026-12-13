@@ -8,8 +8,10 @@
 # through udev, so listing them never touches a busy drive), or only those
 # named with -d, plus any ISO images or BDMV/VIDEO_TS folders given as PATH or
 # added with `a`. Pick sources (those named with -d or PATH are scanned
-# straight away), tick titles per source, and all sources rip at the same time. Titles within one source rip one after another, since a drive
-# reads one thing at a time.
+# straight away), tick titles per source, and all sources rip at the same time.
+# Titles within one source rip one after another, since a drive reads one thing
+# at a time. With sources named, ripbd quits 5 s after every rip succeeds (a key
+# keeps it open), so a caller such as ripdesk can eject the disc.
 #
 # With -t or -l it runs straight through on the command line instead, which
 # also suits scripts and cron (no colour or progress line off a terminal).
@@ -64,6 +66,7 @@ HOME = os.path.expanduser('~')
 ARCHIVE = None               # set in main(): -o, RIPBD_ARCHIVE or the XDG default
 MINLENGTH = int(os.environ.get('RIPBD_MINLENGTH', '120'))
 MAKEMKVCON = os.environ.get('RIPBD_MAKEMKVCON', 'makemkvcon')
+AUTOQUIT_S = 5                # with sources named, quit this long after every rip succeeds
 STATE_DIR = os.path.join(os.environ.get('XDG_STATE_HOME') or os.path.join(HOME, '.local/state'), 'ripbd')
 
 LOCK = threading.RLock()     # guards Source/Job fields shared with workers
@@ -436,6 +439,10 @@ class App:
         # Scan the picked sources as soon as they all have a disc, until a key
         # is pressed: set for sources named on the command line.
         self.autoscan = False
+        # Quit AUTOQUIT_S after every rip ends done or skipped, unless a key is
+        # pressed after that: set for sources named on the command line, so a
+        # caller like ripdesk can eject. finished_at: when the rips ended.
+        self.autoquit, self.finished_at = False, None
         curses.curs_set(0)
         curses.use_default_colors()
         for i, c in enumerate((curses.COLOR_CYAN, curses.COLOR_GREEN, curses.COLOR_YELLOW,
@@ -478,6 +485,10 @@ class App:
 
     def ripping(self):
         return any(s.state == 'ripping' for s in self.sources)
+
+    def all_ripped(self):
+        jobs = [j for s in self.sources for j in s.jobs]
+        return bool(jobs) and not self.ripping() and all(j.state in ('done', 'exists') for j in jobs)
 
     def spawn(self, fn, src):
         t = threading.Thread(target=fn, args=(src,), daemon=True)
@@ -641,6 +652,10 @@ class App:
             self.put(2 + i, 1, l, a)
         if self.ripping():
             self.footer([('↑↓', 'scroll'), ('q', 'stop and quit')])
+        elif self.autoquit and self.finished_at is not None:
+            left = max(0, AUTOQUIT_S - int(time.time() - self.finished_at))
+            self.note = f'All rips finished. Closing in {left} s; any key keeps this open.'
+            self.footer([('q', 'quit')])
         else:
             self.note = 'All rips finished.'
             self.footer([('q', 'quit')])
@@ -653,6 +668,10 @@ class App:
             if self.autoscan:
                 self.scan_picked()
                 self.autoscan = self.screen == 'sources'
+            if self.autoquit and self.screen == 'rip' and self.all_ripped():
+                self.finished_at = self.finished_at or time.time()
+                if time.time() - self.finished_at >= AUTOQUIT_S:
+                    return
             self.draw()
             try:
                 ch = self.scr.get_wch()
@@ -663,6 +682,8 @@ class App:
             if ch == curses.KEY_RESIZE:
                 continue
             self.note, self.autoscan = '', False
+            if self.finished_at is not None:
+                self.autoquit = False
             if not getattr(self, 'key_' + self.screen)(ch):
                 return
 
@@ -1235,7 +1256,7 @@ def main(argv):
         nonlocal app
         app = App(scr, sources)
         # Sources named on the command line need no picking: scan them now.
-        app.autoscan = bool(wanted or paths)
+        app.autoscan = app.autoquit = bool(wanted or paths)
         app.run()
 
     try:
