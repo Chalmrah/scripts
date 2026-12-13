@@ -7,8 +7,8 @@
 # With no -t or -l it opens the TUI. Sources are the optical drives (found
 # through udev, so listing them never touches a busy drive), or only those
 # named with -d, plus any ISO images or BDMV/VIDEO_TS folders given as PATH or
-# added with `a`. Pick sources, tick titles per source, and all sources rip at
-# the same time. Titles within one source rip one after another, since a drive
+# added with `a`. Pick sources (those named with -d or PATH are scanned
+# straight away), tick titles per source, and all sources rip at the same time. Titles within one source rip one after another, since a drive
 # reads one thing at a time.
 #
 # With -t or -l it runs straight through on the command line instead, which
@@ -433,6 +433,9 @@ class App:
         self.scr, self.sources = scr, sources
         self.screen, self.cur, self.tab, self.rip_top = 'sources', 0, 0, 0
         self.note, self.workers, self.last_poll = '', [], 0.0
+        # Scan the picked sources as soon as they all have a disc, until a key
+        # is pressed: set for sources named on the command line.
+        self.autoscan = False
         curses.curs_set(0)
         curses.use_default_colors()
         for i, c in enumerate((curses.COLOR_CYAN, curses.COLOR_GREEN, curses.COLOR_YELLOW,
@@ -647,6 +650,9 @@ class App:
         while True:
             if self.screen == 'sources' and time.time() - self.last_poll > 2:
                 self.poll_media()
+            if self.autoscan:
+                self.scan_picked()
+                self.autoscan = self.screen == 'sources'
             self.draw()
             try:
                 ch = self.scr.get_wch()
@@ -656,7 +662,7 @@ class App:
                 ch = 'q'
             if ch == curses.KEY_RESIZE:
                 continue
-            self.note = ''
+            self.note, self.autoscan = '', False
             if not getattr(self, 'key_' + self.screen)(ch):
                 return
 
@@ -716,19 +722,23 @@ class App:
                         self.sources.append(s)
                         self.cur = len(self.sources) - 1
         elif ch in ('\n', '\r', curses.KEY_ENTER):
-            picked = self.picked()
-            if not picked:
-                self.note = 'Pick at least one source with space.'
-                return True
-            empty = [s.label for s in picked if not s.has_disc]
-            if empty:
-                self.note = f'No disc in {", ".join(empty)}.'
-                return True
-            for s in picked:
-                if s.state in ('idle', 'error'):
-                    self.spawn(scan, s)
-            self.screen, self.tab = 'titles', 0
+            self.scan_picked()
         return True
+
+    def scan_picked(self):
+        """Scan the picked sources and go to the titles screen, or say why not."""
+        picked = self.picked()
+        if not picked:
+            self.note = 'Pick at least one source with space.'
+            return
+        empty = [s.label for s in picked if not s.has_disc]
+        if empty:
+            self.note = f'No disc in {", ".join(empty)}.'
+            return
+        for s in picked:
+            if s.state in ('idle', 'error'):
+                self.spawn(scan, s)
+        self.screen, self.tab = 'titles', 0
 
     def key_titles(self, ch):
         picked = self.picked()
@@ -1224,6 +1234,8 @@ def main(argv):
     def tui(scr):
         nonlocal app
         app = App(scr, sources)
+        # Sources named on the command line need no picking: scan them now.
+        app.autoscan = bool(wanted or paths)
         app.run()
 
     try:
