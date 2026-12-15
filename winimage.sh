@@ -22,9 +22,8 @@
 #   WINIMAGE_RAW=1           show partclone/dd's own output instead of the
 #                            formatted view
 #
-# partclone and dd output for the last run is kept in
-# ${XDG_STATE_HOME:-~/.local/state}/winimage/last-<backup|restore>.txt
-# (root's state dir when run under sudo).
+# partclone and dd output isn't kept: a failed partition shows the tool's last
+# lines instead.
 set -euo pipefail
 
 # Colour only on a terminal, and never when NO_COLOR is set (no-color.org).
@@ -33,10 +32,18 @@ if [ -t 1 ] && [ -t 2 ] && [ -z "${NO_COLOR:-}" ]; then
 else
     B='' DIM='' RED='' GRN='' YEL='' CYN='' RST=''
 fi
-RULE='────────────────────────────────────────────────────────────'
-err()  { printf '%s✗ %s%s\n' "$RED" "$1" "$RST" >&2; shift; [ $# -eq 0 ] || printf '  %s\n' "$@" >&2; }
+# Glyphs: the ASCII set when the locale isn't UTF-8 or on the Linux console
+# (a live USB's text console is the likely place to run this).
+if [ "$(locale charmap 2>/dev/null)" = UTF-8 ] && [ "${TERM:-}" != linux ]; then
+    OK='✓' BAD='✗' SEP='·' ARR='→' HR='─' BUSY='⋯' UI_ASCII=0
+else
+    OK='+' BAD='x' SEP='-' ARR='->' HR='-' BUSY='..' UI_ASCII=1
+fi
+export UI_ASCII
+RULE=$(printf '%60s' '' | sed "s/ /$HR/g")
+err()  { printf '%s%s %s%s\n' "$RED" "$BAD" "$1" "$RST" >&2; shift; [ $# -eq 0 ] || printf '  %s\n' "$@" >&2; }
 warn() { printf '%s! %s%s\n' "$YEL" "$1" "$RST" >&2; shift; [ $# -eq 0 ] || printf '  %s\n' "$@" >&2; }
-heading() { local t="── $1 "; printf '\n%s%s%s%s\n' "$B$CYN" "$t" "${RULE:${#t}}" "$RST"; }
+heading() { local t="$HR$HR $1 "; printf '\n%s%s%s%s\n' "$B$CYN" "$t" "${RULE:${#t}}" "$RST"; }
 field() { printf '  %s%-9s%s %s\n' "$DIM" "$1" "$RST" "$2"; }
 # Under sudo, $HOME is root's; show paths relative to the invoking user's home.
 SHOWN_HOME="$HOME"
@@ -116,8 +123,8 @@ RAW_BITLOCKER=${WINIMAGE_RAW_BITLOCKER:-${RAW_BITLOCKER:-0}}
 [ "$(lsblk -dno TYPE "$DISK")" = disk ] ||
     { err "$DISK is a partition, not a whole disk." "Pass the disk itself, e.g. ${DISK%p[0-9]*}."; exit 1; }
 
-RAWLOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/winimage"
-RAWLOG="$RAWLOG_DIR/last-$MODE.txt"
+# The formatter leaves the tool's last lines here, for the failure message.
+TAILF="$(mktemp)"
 
 # Things that stop the run. Collected rather than fatal one at a time, so a
 # dry run (and a real one) lists everything wrong in one go.
@@ -135,7 +142,7 @@ disk_desc() {
     local model size
     model="$(lsblk -dno MODEL "$1" | sed 's/ *$//')"
     size="$(lsblk -bdno SIZE "$1")"
-    printf '%s  %s(%s%s)%s' "$1" "$DIM" "${model:+$model · }" "$(human "$size")" "$RST"
+    printf '%s  %s(%s%s)%s' "$1" "$DIM" "${model:+$model $SEP }" "$(human "$size")" "$RST"
 }
 
 # One line per partition: <path> <partnum> <fstype or -> <bytes> <type name>
@@ -158,23 +165,27 @@ partition_path() {
 }
 
 # partclone/dd stderr goes through this: a 20-cell progress bar on one dim
-# status line, real errors shown, everything appended to RAWLOG.
+# status line, real errors shown, and the last 15 other lines written to the
+# tail file at EOF (nothing else is kept).
 FORMATTER_PY=$(cat <<'PY'
-import os, re, select, shutil, signal, sys, time
+import collections, os, re, select, shutil, signal, sys, time
 
 # Ctrl-C reaches the whole pipeline; keep reading so the tool's last words get
 # shown, and exit on EOF once it's gone.
 signal.signal(signal.SIGINT, signal.SIG_IGN)
 
-rawpath, label, total = sys.argv[1], sys.argv[2], int(sys.argv[3] or 0)
+tailpath, label, total = sys.argv[1], sys.argv[2], int(sys.argv[3] or 0)
+if os.environ.get('UI_ASCII') == '1':
+    FULL, EMPTY, BUSY, SEP = '#', '.', '..', '-'
+else:
+    FULL, EMPTY, BUSY, SEP = '█', '░', '⋯', '·'
 out = sys.stdout
 ISTTY = out.isatty()
 COLOUR = ISTTY and not os.environ.get('NO_COLOR')
 def c(code):
     return (lambda s: f'\x1b[{code}m{s}\x1b[0m') if COLOUR else (lambda s: s)
 DIM, RED, YEL = c('2'), c('31'), c('33')
-raw = open(rawpath, 'a', encoding='utf-8')
-raw.write(f'\n=== {label}  {time.strftime("%Y-%m-%d %H:%M:%S")} ===\n')
+tail = collections.deque(maxlen=15)
 ANSI = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
 start = time.monotonic()
 
@@ -198,7 +209,7 @@ def say(s):
 
 def bar(p):
     n = max(0, min(20, int(p / 5)))
-    return '█' * n + '░' * (20 - n)
+    return FULL * n + EMPTY * (20 - n)
 
 def dur(s):
     s = int(s)
@@ -211,7 +222,7 @@ def human_rate(bps):
         bps /= 1000
 
 def show(pct, extra):
-    status(f'  ⋯ {label}  {bar(pct)} {pct:3.0f}%  ' + ' · '.join(x for x in extra if x))
+    status(f'  {BUSY} {label}  {bar(pct)} {pct:3.0f}%  ' + f' {SEP} '.join(x for x in extra if x))
 
 NOISE = re.compile(r'current block:|Total Time:|records (in|out)$|^Partclone v|^Syncing|'
                    r'^(Starting to|Reading Super|Calculating bitmap|done!|memory needed|'
@@ -241,6 +252,7 @@ def handle(seg):
         return
     if NOISE.search(s):
         return
+    tail.append(s)
     if BAD.search(s):
         say('    ' + RED(s))
     elif re.search(r'(?i)warn', s):
@@ -252,8 +264,6 @@ while True:
     if not data:
         break
     text = data.decode('utf-8', 'replace')
-    raw.write(text)
-    raw.flush()
     buf += text
     while True:
         m = re.search(r'[\r\n]', buf)
@@ -265,6 +275,8 @@ handle(buf)
 if shown:
     out.write('\r\x1b[K')
 out.flush()
+with open(tailpath, 'w', encoding='utf-8') as f:
+    f.write('\n'.join(tail) + '\n' if tail else '')
 PY
 )
 
@@ -274,7 +286,7 @@ progress() {
     if [ "${WINIMAGE_RAW:-0}" = 1 ]; then
         cat >&2
     else
-        python3 -c "$FORMATTER_PY" "$RAWLOG" "$@"
+        python3 -c "$FORMATTER_PY" "$TAILF" "$@"
     fi
 }
 
@@ -283,14 +295,14 @@ STAGE='' PARTIAL='' INTERRUPT_NOTE=''
 cleanup() {
     [ -n "$STAGE" ] && rm -rf "$STAGE"
     [ -n "$PARTIAL" ] && rm -f "$PARTIAL"
+    rm -f "$TAILF"
     return 0
 }
 trap cleanup EXIT
 on_interrupt() {
     clear_status
     echo >&2
-    err "Interrupted." ${INTERRUPT_NOTE:+"$INTERRUPT_NOTE"} \
-        "partclone/dd output: $(tildify "$RAWLOG")"
+    err "Interrupted." ${INTERRUPT_NOTE:+"$INTERRUPT_NOTE"}
     exit 130
 }
 
@@ -307,7 +319,7 @@ show_problems() {
 
 dry_done() {
     echo
-    printf '  %s✓ Dry run: nothing written.%s\n' "$GRN" "$RST"
+    printf '  %s'"$OK"' Dry run: nothing written.%s\n' "$GRN" "$RST"
     exit 0
 }
 
@@ -315,7 +327,7 @@ backup() {
     local part n fs size tname method file t0 rcs free disk_bytes
     local -a parts=()
 
-    heading "winimage · backup"
+    heading "winimage $SEP backup"
     field Disk "$(disk_desc "$DISK")"
     field Archive "$(tildify "$ARCHIVE")"
     field Zstd "level $ZSTD_LEVEL"
@@ -358,8 +370,6 @@ backup() {
     show_problems
     [ "$DRY" = 1 ] && dry_done
 
-    mkdir -p "$RAWLOG_DIR"
-    : > "$RAWLOG"
     INTERRUPT_NOTE="Partial archive removed."
     trap on_interrupt INT TERM
 
@@ -375,7 +385,7 @@ backup() {
         "$(blockdev --getsize64 "$DISK")" "$(blockdev --getss "$DISK")" > "$STAGE/disk.info"
     (cd "$STAGE" && sha256sum gpt.bin layout.txt disk.info > SHA256SUMS)
     tar -cf "$ARCHIVE" -C "$STAGE" gpt.bin layout.txt disk.info
-    printf '  %s✓%s Partition table\n' "$GRN" "$RST"
+    printf '  %s'"$OK"'%s Partition table\n' "$GRN" "$RST"
 
     : > "$STAGE/manifest"
     for p in "${parts[@]}"; do
@@ -397,13 +407,14 @@ backup() {
         set -e
         if [ "${rcs[0]}" -ne 0 ] || [ "${rcs[1]}" -ne 0 ]; then
             clear_status
+            mapfile -t tool_tail < "$TAILF"
             if [ "$method" = partclone ] && [ "${rcs[0]}" -ne 0 ]; then
                 err "partclone.$fs failed on p$n (exit ${rcs[0]})." \
                     "A dirty or hibernated NTFS volume means Fast Startup is on: turn it off and do a full shutdown." \
-                    "partclone output: $(tildify "$RAWLOG")"
+                    "" "Last lines from partclone:" "${tool_tail[@]}"
             else
                 err "Imaging p$n failed ($method exit ${rcs[0]}, zstd exit ${rcs[1]})." \
-                    "Output: $(tildify "$RAWLOG")"
+                    "" "Last lines from $method:" "${tool_tail[@]}"
             fi
             echo >&2
             err "Partial archive removed."
@@ -411,7 +422,7 @@ backup() {
         fi
         printf '%s\t%s\t%s\t%s\n' "$n" "$fs" "$method" "$file" >> "$STAGE/manifest"
         (cd "$STAGE" && sha256sum "$file" >> SHA256SUMS)
-        printf '  %s✓%s %-4s %-6s %10s  →  %-9s %s%s%s\n' "$GRN" "$RST" "p$n" "$fs" \
+        printf '  %s'"$OK"'%s %-4s %-6s %10s  '"$ARR"'  %-9s %s%s%s\n' "$GRN" "$RST" "p$n" "$fs" \
             "$(human "$size")" "$(human "$(stat -c %s "$STAGE/$file")")" \
             "$DIM" "$(duration $((SECONDS - t0)))" "$RST"
         tar -rf "$ARCHIVE" -C "$STAGE" "$file"
@@ -424,7 +435,7 @@ backup() {
     trap - INT TERM
 
     heading "Done in $(duration "$SECONDS")"
-    printf '  %s✓ Archive written%s\n' "$GRN" "$RST"
+    printf '  %s'"$OK"' Archive written%s\n' "$GRN" "$RST"
     field Size "$(human "$(stat -c %s "$ARCHIVE")")  $DIM(from $(human "$disk_bytes") disk)$RST"
     field Path "$(tildify "$ARCHIVE")"
     field Restore "sudo winimage restore $(tildify "$ARCHIVE") <disk>"
@@ -434,7 +445,7 @@ restore() {
     local n fs method file part src_bytes src_ss tgt_bytes tgt_ss ans t0 rcs
     local -a members=()
 
-    heading "winimage · restore"
+    heading "winimage $SEP restore"
     field Archive "$(tildify "$ARCHIVE")"
     [ -f "$ARCHIVE" ] || { err "$(tildify "$ARCHIVE") is not a file."; exit 1; }
     [ -r "$ARCHIVE" ] || { err "Can't read $(tildify "$ARCHIVE")."; exit 1; }
@@ -481,13 +492,11 @@ restore() {
         dry_done
     fi
 
-    mkdir -p "$RAWLOG_DIR"
-    : > "$RAWLOG"
     trap on_interrupt INT TERM
 
     # One pass over the archive: hash each member as tar extracts it to stdout.
     heading Verify
-    status "  ⋯ Reading $(human "$(stat -c %s "$ARCHIVE")") to check checksums"
+    status "  $BUSY Reading $(human "$(stat -c %s "$ARCHIVE")") to check checksums"
     tar -xf "$ARCHIVE" --to-command='printf "%s  %s\n" "$(sha256sum | cut -d" " -f1)" "$TAR_FILENAME"' \
         > "$STAGE/got"
     clear_status
@@ -497,7 +506,7 @@ restore() {
         err "Checksum mismatch; $DISK not touched:" $bad
         exit 1
     fi
-    printf '  %s✓%s Checksums match  %s(%s files)%s\n' "$GRN" "$RST" "$DIM" "$(wc -l < "$STAGE/SHA256SUMS")" "$RST"
+    printf '  %s'"$OK"'%s Checksums match  %s(%s files)%s\n' "$GRN" "$RST" "$DIM" "$(wc -l < "$STAGE/SHA256SUMS")" "$RST"
 
     echo
     lsblk -o NAME,SIZE,MODEL,SERIAL,FSTYPE,LABEL "$DISK" | sed 's/^/  /'
@@ -512,7 +521,7 @@ restore() {
     sgdisk -e "$DISK" > /dev/null   # move the backup GPT to the end if the disk is bigger
     partprobe "$DISK"
     udevadm settle
-    printf '  %s✓%s Partition table\n' "$GRN" "$RST"
+    printf '  %s'"$OK"'%s Partition table\n' "$GRN" "$RST"
 
     for m in "${members[@]}"; do
         IFS=$'\t' read -r n fs method file <<< "$m"
@@ -534,18 +543,19 @@ restore() {
         set -e
         if [ "${rcs[*]}" != "0 0 0" ]; then
             clear_status
+            mapfile -t tool_tail < "$TAILF"
             err "Restoring p$n failed (tar/zstd/$method exits: ${rcs[*]})." \
-                "$INTERRUPT_NOTE" "Output: $(tildify "$RAWLOG")"
+                "$INTERRUPT_NOTE" "" "Last lines from $method:" "${tool_tail[@]}"
             exit 1
         fi
-        printf '  %s✓%s %-4s %-6s →  %-16s %s%s%s\n' "$GRN" "$RST" "p$n" "$fs" "$part" \
+        printf '  %s'"$OK"'%s %-4s %-6s '"$ARR"'  %-16s %s%s%s\n' "$GRN" "$RST" "p$n" "$fs" "$part" \
             "$DIM" "$(duration $((SECONDS - t0)))" "$RST"
     done
 
     sync
     trap - INT TERM
     heading "Done in $(duration "$SECONDS")"
-    printf '  %s✓ %s restored%s\n' "$GRN" "$DISK" "$RST"
+    printf '  %s'"$OK"' %s restored%s\n' "$GRN" "$DISK" "$RST"
     if [ "$tgt_bytes" -gt "$src_bytes" ]; then
         field Next "$(human $((tgt_bytes - src_bytes))) unallocated: grow C: in Disk Management (or ntfsresize)."
     fi

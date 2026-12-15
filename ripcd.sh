@@ -39,10 +39,18 @@ if [ -t 1 ] && [ -t 2 ] && [ -z "${NO_COLOR:-}" ]; then
 else
     B='' DIM='' RED='' GRN='' YEL='' CYN='' RST=''
 fi
-RULE='────────────────────────────────────────────────────────────'
-err()  { printf '%s✗ %s%s\n' "$RED" "$1" "$RST" >&2; shift; [ $# -eq 0 ] || printf '  %s\n' "$@" >&2; }
+# Glyphs: the ASCII set when the locale isn't UTF-8 or on the Linux console
+# (the live-ripper ISO before a desktop starts). The formatter reads UI_ASCII.
+if [ "$(locale charmap 2>/dev/null)" = UTF-8 ] && [ "${TERM:-}" != linux ]; then
+    BAD='✗' HR='─' UI_ASCII=0
+else
+    BAD='x' HR='-' UI_ASCII=1
+fi
+export UI_ASCII
+RULE=$(printf '%60s' '' | sed "s/ /$HR/g")
+err()  { printf '%s'"$BAD"' %s%s\n' "$RED" "$1" "$RST" >&2; shift; [ $# -eq 0 ] || printf '  %s\n' "$@" >&2; }
 warn() { printf '%s! %s%s\n' "$YEL" "$1" "$RST" >&2; shift; [ $# -eq 0 ] || printf '  %s\n' "$@" >&2; }
-heading() { local t="── $1 "; printf '\n%s%s%s%s\n' "$B$CYN" "$t" "${RULE:${#t}}" "$RST"; }
+heading() { local t="$HR$HR $1 "; printf '\n%s%s%s%s\n' "$B$CYN" "$t" "${RULE:${#t}}" "$RST"; }
 field() { printf '  %s%-9s%s %s\n' "$DIM" "$1" "$RST" "$2"; }
 tildify() { printf '%s' "${1/#"$HOME"/\~}"; }
 
@@ -190,7 +198,11 @@ raw = open(sys.argv[1], 'w', encoding='utf-8') if len(sys.argv) > 1 else None
 def c(code):
     return (lambda s: f'\x1b[{code}m{s}\x1b[0m') if COLOUR else (lambda s: s)
 B, DIM, RED, GRN, YEL, CYN = c('1'), c('2'), c('31'), c('32'), c('33'), c('1;36')
-RULE = '─' * 60
+if os.environ.get('UI_ASCII') == '1':
+    OK, BAD, SEP, HR, BUSY = '+', 'x', '-', '-', '..'
+else:
+    OK, BAD, SEP, HR, BUSY = '✓', '✗', '·', '─', '⋯'
+RULE = HR * 60
 
 status_shown = False
 def clear_status():
@@ -237,7 +249,7 @@ def say(s=''):
     out.flush()
 
 def heading(t):
-    t = f'── {t} '
+    t = f'{HR}{HR} {t} '
     say()
     say(CYN(t + RULE[len(t):]))
 
@@ -270,7 +282,7 @@ def flush_releases():
         if len(rels) > 1:
             extra = [f"id {r.get('Release', '?')}", r.get('Duration', '')] + extra
         if extra:
-            field('', DIM(' · '.join(x for x in extra if x)))
+            field('', DIM(f' {SEP} '.join(x for x in extra if x)))
         if r.get('URL'):
             field('', DIM(r['URL']))
 
@@ -284,7 +296,7 @@ def end_scan():
     if st['scanned']:
         qerr = st['qerr']
         note = '  ' + DIM(f'({qerr} Q sub-channel CRC errors)') if qerr else ''
-        say(f"  {GRN('✓')} Read table of contents{note}")
+        say(f"  {GRN(OK)} Read table of contents{note}")
         st['scanned'] = 0
 
 def log(level, msg):
@@ -299,7 +311,7 @@ def log(level, msg):
             st['track'], st['crc_ok'] = (n, trackname(m[4])), False
             if m[3]:
                 say(f"  {YEL('!')} {tnum(n)}  {YEL('retry ' + m[3])}")
-            status(f'  ⋯ {tnum(n)}  {st["track"][1]}')
+            status(f'  {BUSY} {tnum(n)}  {st["track"][1]}')
             track_progress(n)
         elif msg.startswith('CRCs match for track'):
             st['crc_ok'] = True
@@ -309,7 +321,7 @@ def log(level, msg):
     if level == 'WARNING':
         say(f"  {YEL('! ' + msg)}")
     else:
-        say(f"  {RED('✗ ' + msg)}")
+        say(f"  {RED(BAD + ' ' + msg)}")
 
 def handle(line):
     s = line.rstrip()
@@ -356,7 +368,7 @@ def handle(line):
         start_ripping()
         st['scanned'] = int(m[1])
         st['qerr'] += int(m[2])
-        status(f"  ⋯ Reading table of contents  {tnum(int(m[1]))}")
+        status(f"  {BUSY} Reading table of contents  {tnum(int(m[1]))}")
         term_progress(3)
         return
     if s.startswith('Peak level:'):
@@ -364,7 +376,7 @@ def handle(line):
     m = re.match(r'Rip quality: ([\d.]+)%', s)
     if m and st['track']:
         n, name = st['track']
-        mark = GRN('✓') if st['crc_ok'] else YEL('?')
+        mark = GRN(OK) if st['crc_ok'] else YEL('?')
         q = f'{m[1]:>6}%'
         say(f"  {mark} {tnum(n)}  {DIM(q) if float(m[1]) >= 100 else YEL(q)}  {name}")
         st['track'] = None
@@ -372,7 +384,7 @@ def handle(line):
     m = re.match(r'Skipping CRC comparison for track (\d+)', s)
     if m:
         name = st['track'][1] if st['track'] else ''
-        say(f"  {RED('✗')} {tnum(int(m[1]))}  {RED('failed')}  {name}")
+        say(f"  {RED(BAD)} {tnum(int(m[1]))}  {RED('failed')}  {name}")
         st['track'] = None
         return
     m = re.match(r'track\s+(\d+): (.+?)\s+\((.*?)\)', s)
@@ -393,10 +405,10 @@ def progress(seg):
     if st['track']:
         desc = re.sub(r' track \d+ of \d+( \(try \d+\))?', '', desc)
     if st['track']:
-        status(f"  ⋯ {tnum(st['track'][0])}  {st['track'][1]}  · {desc} {m[2]}%")
+        status(f"  {BUSY} {tnum(st['track'][0])}  {st['track'][1]}  {SEP} {desc} {m[2]}%")
         track_progress(st['track'][0], int(m[2]))
     else:
-        status(f'  ⋯ {desc} {m[2]}%')
+        status(f'  {BUSY} {desc} {m[2]}%')
 
 def prompt(text):
     flush_releases()
@@ -414,7 +426,7 @@ def finish():
         confs = [a[2] for a in ok if a[2] is not None]
         if len(ok) == len(st['ar']):
             rng = f'{min(confs)}–{max(confs)}' if confs and min(confs) != max(confs) else (str(confs[0]) if confs else '?')
-            say(f"  {GRN('✓')} AccurateRip  {len(ok)}/{len(st['ar'])} accurate  {DIM('(confidence ' + rng + ')')}")
+            say(f"  {GRN(OK)} AccurateRip  {len(ok)}/{len(st['ar'])} accurate  {DIM('(confidence ' + rng + ')')}")
         else:
             say(f"  {YEL('!')} AccurateRip  {len(ok)}/{len(st['ar'])} accurate")
             for n, what, conf in st['ar']:
