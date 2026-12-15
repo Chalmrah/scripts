@@ -43,8 +43,7 @@
 #
 # Needs MakeMKV's makemkvcon (with a registration key or the current free beta
 # key) and udevadm; both are checked before anything runs. makemkvcon's
-# unformatted output for the last scan and rips of each source is kept in
-# ${XDG_STATE_HOME:-~/.local/state}/ripbd/<source>-last.txt.
+# output isn't kept: a failed rip shows MakeMKV's last few messages instead.
 import fcntl
 import glob
 import os
@@ -55,6 +54,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 
 try:
@@ -67,7 +67,6 @@ ARCHIVE = None               # set in main(): -o, RIPBD_ARCHIVE or the XDG defau
 MINLENGTH = int(os.environ.get('RIPBD_MINLENGTH', '120'))
 MAKEMKVCON = os.environ.get('RIPBD_MAKEMKVCON', 'makemkvcon')
 AUTOQUIT_S = 5                # with sources named, quit this long after every rip succeeds
-STATE_DIR = os.path.join(os.environ.get('XDG_STATE_HOME') or os.path.join(HOME, '.local/state'), 'ripbd')
 
 LOCK = threading.RLock()     # guards Source/Job fields shared with workers
 STOP = threading.Event()     # set on quit: workers stop and clean up
@@ -164,6 +163,7 @@ class Job:
     msg: str = ''
     out: str = ''
     started: float = 0.0
+    tail: list = field(default_factory=list)   # MakeMKV's last messages, if it failed
 
 
 @dataclass
@@ -187,6 +187,7 @@ class Source:
     proc: subprocess.Popen = None
     cur: int = 0
     top: int = 0
+    recent: deque = field(default_factory=lambda: deque(maxlen=4))   # last MSG texts
 
     @property
     def spec(self):
@@ -287,11 +288,7 @@ def take_lock(src):
     return True
 
 
-def raw_log(src):
-    return os.path.join(STATE_DIR, re.sub(r'[^\w.-]', '_', src.label) + '-last.txt')
-
-
-def run_makemkv(src, args, on_line, fresh_log=False):
+def run_makemkv(src, args, on_line):
     """Run makemkvcon in robot mode, feeding each parsed line to on_line."""
     cmd = [MAKEMKVCON, '-r', '--noscan', '--progress=-same', f'--minlength={MINLENGTH}', *args]
     # Own session, so a Ctrl-C in the terminal doesn't kill it behind our back;
@@ -301,17 +298,17 @@ def run_makemkv(src, args, on_line, fresh_log=False):
                             bufsize=1, start_new_session=True)
     with LOCK:
         src.proc = proc
-    with open(raw_log(src), 'w' if fresh_log else 'a', encoding='utf-8') as raw:
-        raw.write(f'$ {" ".join(cmd)}\n')
-        for line in proc.stdout:
-            raw.write(line)
-            key, f = parse_line(line)
-            with LOCK:
-                if key == 'MSG' and len(f) > 3:
-                    src.msg = f[3]
-                elif key == 'PRGV' and len(f) > 2 and int(f[2] or 0):
-                    src.pct = int(f[1]) / int(f[2])
-                on_line(key, f)
+    with LOCK:
+        src.recent.clear()
+    for line in proc.stdout:
+        key, f = parse_line(line)
+        with LOCK:
+            if key == 'MSG' and len(f) > 3:
+                src.msg = f[3]
+                src.recent.append(f[3])
+            elif key == 'PRGV' and len(f) > 2 and int(f[2] or 0):
+                src.pct = int(f[1]) / int(f[2])
+            on_line(key, f)
     rc = proc.wait()
     with LOCK:
         src.proc = None
@@ -338,7 +335,7 @@ def scan(src):
             t.streams[int(f[1])][int(f[2])] = f[4]
 
     try:
-        rc = run_makemkv(src, ['info', src.spec], on, fresh_log=True)
+        rc = run_makemkv(src, ['info', src.spec], on)
     except OSError as e:
         with LOCK:
             src.state, src.msg = 'error', f'{MAKEMKVCON}: {e.strerror}'
@@ -354,7 +351,7 @@ def scan(src):
                 src.msg = ('MakeMKV has no valid key (it says "version is too old"). The free '
                            'beta key is at https://forum.makemkv.com/forum/viewtopic.php?t=1053')
             else:
-                src.msg = (src.msg or f'makemkvcon exited {rc}') + f'  (see {tildify(raw_log(src))})'
+                src.msg = src.msg or f'makemkvcon exited {rc}'
         else:
             src.titles = [titles[k] for k in sorted(titles)]
             src.disc_name = cinfo.get(2) or cinfo.get(32) or src.label
@@ -420,9 +417,11 @@ def rip(src):
             if ok:
                 job.state, job.pct, job.msg = 'done', 1.0, ''
             else:
-                job.state = 'stopped' if STOP.is_set() else 'failed'
                 if rc and not saved:
                     job.msg = f'{job.msg}  (makemkvcon exited {rc})'.strip()
+                if not STOP.is_set():
+                    job.tail = [m for m in src.recent if m not in job.msg][-3:]
+                job.state = 'stopped' if STOP.is_set() else 'failed'
     if created and not os.listdir(folder):
         os.rmdir(folder)
     with LOCK:
@@ -906,10 +905,10 @@ def summary(sources):
         fieldline('Folder', tildify(os.path.join(ARCHIVE, s.folder)))
         for j in s.jobs:
             print(job_line(j))
+            for m in j.tail:
+                print(f'      {DIM(m)}')
             if j.state in ('failed', 'stopped'):
                 worst = max(worst, 130 if j.state == 'stopped' else 1)
-        if any(j.state not in ('done', 'exists') for j in s.jobs):
-            fieldline('Raw log', tildify(raw_log(s)))
     return worst
 
 
@@ -1093,6 +1092,8 @@ def cli(sources, args):
                         reported.add(id(j))
                         status.clear()
                         print(f'{s.label + ":":<6}' + job_line(j) if len(sources) > 1 else job_line(j))
+                        for m in j.tail:
+                            print(f'      {DIM(m)}')
             return '  ⋯ ' + '  ·  '.join(
                 f'{s.label} t{j.title.idx:02d} {j.pct * 100:.0f}%{eta(j)}  {j.phase}'
                 for s in sources for j in s.jobs if j.state == 'ripping')
@@ -1118,8 +1119,6 @@ def cli(sources, args):
         for j in s.jobs:
             if j.state in ('failed', 'stopped'):
                 worst = 1
-        if any(j.state == 'failed' for j in s.jobs):
-            fieldline('Raw log', tildify(raw_log(s)))
         fieldline('Folder', tildify(os.path.join(ARCHIVE, s.folder)))
     return worst
 
@@ -1221,7 +1220,6 @@ def main(argv):
                 'Drives here: ' + (', '.join(s.path for s in drives) or 'none'))
             return 2
         wanted.append(match[0])
-    os.makedirs(STATE_DIR, exist_ok=True)
 
     if args.titles or args.list:
         sources = wanted + paths

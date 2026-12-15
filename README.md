@@ -1,5 +1,7 @@
 # Scripts
 
+- **convert-folder.sh** transcodes every non-HEVC video under a folder to HEVC MKV with HandBrake NVENC, passing audio and subtitles through, with the same settings as micromediamanager.
+  Output goes to `<dest>/<folder name>/` (default `~/data/tmp`); files already converted or already HEVC are skipped. Run `convert-folder.sh <folder> [dest] [quality]`.
 - **ripcd.sh** backs up an audio CD you legally own to tagged FLAC with whipper, using MusicBrainz metadata and AccurateRip verification.
   Rips land in `~/Music/CDs/<Album Artist>/<Album>/` with a cue, log, m3u and cover art. Run `ripcd` with a disc in the drive.
 - **ripbd.py** backs up a Blu-ray or DVD you legally own to MKV with MakeMKV, from the disc itself or from an ISO image, BDMV or VIDEO_TS folder made from it.
